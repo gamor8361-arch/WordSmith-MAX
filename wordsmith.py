@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 """
-WordSmith MAX - Generateur de wordlists personnalisees ultra-complet.
-Analyse psychologique des schemas de mots de passe reels :
-  - Mot + annee de naissance / mariage
-  - Mot + sequences numeriques (123, 1234, 123456...)
-  - Clavier (qwerty, azerty, !@#$)
-  - Leetspeak multi-niveaux, toutes les casses, mots inverses
-  - Tous les formats de dates (JJ/MM/AAAA, MMAAAA, AAAA, etc.)
-  - Combinaisons multi-mots avec separateurs
-Pour tests de securite autorises uniquement.
+WordSmith MAX (Simple Edition)
+Génère une wordlist personnalisée à partir de toutes les infos fournies.
+Usage autorisé uniquement (audit / récupération de mots de passe autorisée).
 """
 
 import argparse
@@ -16,314 +10,229 @@ import itertools
 import os
 import re
 import sys
-from datetime import datetime
 
-# ============================================================
-# 1. PROFIL : maximum d'infos sur la cible
-#    clé interne -> (option courte, libellé)
-#    Lettres réservées : -h (aide), -i, -m, -M, -C, -L, -N, -o
-# ============================================================
-FIELDS = {
-    "firstname": ("f", "Prenom"),
-    "lastname":  ("l", "Nom"),
-    "nickname":  ("n", "Surnom / pseudo"),
-    "pet":       ("p", "Animal favori"),
-    "company":   ("c", "Entreprise"),
-    "city":      ("t", "Ville (town)"),
-    "country":   ("y", "Pays"),
-    "child":     ("k", "Enfant (kid)"),
-    "partner":   ("a", "Conjoint(e)"),
-    "hobby":     ("v", "Loisir"),
-    "sport":     ("s", "Sport / equipe"),
-    "food":      ("g", "Nourriture / boisson"),
-    "music":     ("u", "Artiste / chanteur"),
-    "movie":     ("e", "Film / serie"),
-    "school":    ("S", "Ecole / universite"),
-    "street":    ("r", "Rue (road)"),
-    "phone":     ("j", "Telephone (derniers chiffres)"),
-    "favnum":    ("q", "Chiffre favori"),
-    "car":       ("w", "Voiture / marque"),
-    "word":      ("x", "Mot favori / devise"),
-    "birthdate": ("d", "Date de naissance (JJ/MM/AAAA)"),
-    "wedding":   ("z", "Date mariage (JJ/MM/AAAA)"),
-}
-
-
-def interactive_profile():
-    print("[*] Mode interactif - laissez vide pour ignorer.\n")
-    p = {}
-    for key, (_flag, label) in FIELDS.items():
-        val = input(f"  {label} [-{_flag}]: ").strip()
-        if val:
-            p[key] = val
-    return p
-
-
-# ============================================================
-# 2. MUTATIONS - analyse psychologique des schemas reels
-# ============================================================
-LEET_LEVELS = {
-    1: {"a": "4", "e": "3", "i": "1", "o": "0", "s": "5", "t": "7"},
-    2: {"a": "@", "e": "3", "i": "1", "o": "0", "s": "$", "t": "+",
-        "b": "8", "g": "9", "l": "1", "z": "2"},
-}
-
-KEYBOARD_WORDS = ["qwerty", "azerty", "qwertz", "asdf", "zxcvbn",
-                  "poiuy", "lkjhg", "1234", "abcd"]
-
-NUMBER_PATTERNS = [
-    "1", "12", "123", "1234", "12345", "123456", "1234567",
-    "12345678", "123456789", "1234567890", "12345678910",
-    "0", "00", "01", "02", "007", "69", "666", "777", "123321",
-    "1111", "0000", "100", "2000", "2001", "111111",
+PROFILE_QUESTIONS = [
+    ("firstname", "Prénom(s)"),
+    ("lastname", "Nom(s)"),
+    ("nickname", "Surnom / pseudo"),
+    ("pet", "Animal(aux)"),
+    ("partner", "Conjoint(e) / proche(s)"),
+    ("city", "Ville(s) / lieu(x)"),
+    ("company", "Entreprise / école / marque"),
+    ("hobby", "Loisir / sport / passion"),
+    ("word", "Mot(s) favori(s)"),
+    ("numbers", "Chiffres / années (ex: 1999, 07, 2025)"),
+    ("dates", "Date(s) (ex: 12/05/1998)"),
 ]
-SYMBOL_SUFFIX = ["!", "!!", ".", "?", "#", "$", "@", "*", "_", "-",
-                 "1", "1!", "!1", "@1", "!!1", "!!1!"]
+
+LEET_MAP = {
+    "a": "@",
+    "e": "3",
+    "i": "1",
+    "o": "0",
+    "s": "$",
+    "t": "7",
+}
+
+COMMON_SUFFIXES = [
+    "", "!", "!!", "1", "12", "123", "1234", "12345", "123456",
+    "2023", "2024", "2025", "2026", "123!", "1234!", "2025!", "2026!",
+    "@", "#", "?", "_", ".", "00", "01", "007", "99",
+]
 
 
-def case_variants(w: str):
-    """Toutes les casses plausibles."""
-    return {w, w.lower(), w.upper(), w.capitalize(),
-            w.title().replace(" ", ""), w.swapcase()}
-
-
-def leet_variants(w: str, level: int = 1):
-    """Toutes les substitutions leet possibles (combinatoire complete)."""
-    subs = LEET_LEVELS[level]
-    results = {w}
-    changed = True
-    while changed:
-        changed = False
-        new = set()
-        for word in results:
-            for i, c in enumerate(word):
-                if c.lower() in subs:
-                    new.add(word[:i] + subs[c.lower()] + word[i + 1:])
-        if new - results:
-            results |= new
-            changed = True
-    return results
-
-
-def _valid_date(y, mo, d):
-    try:
-        datetime(int(y), int(mo), int(d))
-        return True
-    except ValueError:
-        return False
-
-
-def date_tokens(date_str: str):
-    """Tous les formats de dates reels observes chez les utilisateurs."""
-    out = set()
-    m = re.match(r"(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})", date_str)
-    if not m:
-        return out
-    d, mo, y = m.group(1).zfill(2), m.group(2).zfill(2), m.group(3)
-    yy = y[-2:]
-    dm, md = d + mo, mo + d
-    d1, m1 = str(int(d)), str(int(mo))
-    patterns = [
-        y, yy, d, mo, dm, md, d1 + m1, m1 + d1,
-        dm + y, md + y, dm + yy, md + yy, y + dm, y + md,
-        f"{d}/{mo}", f"{d}-{mo}", f"{d}.{mo}",
-        f"{d}/{mo}/{y}", f"{d}-{mo}-{y}", f"{d}.{mo}.{y}",
-        d1 + m1 + y, m1 + d1 + y, d1 + m1 + yy, y + m1 + d1,
-        f"{mo}/{d}", f"{mo}-{d}",
-    ]
-    if _valid_date(y, mo, d):
-        patterns.append(d + mo)
-    out |= {p for p in patterns if p}
-    return out
-
-
-# ============================================================
-# 3. GENERATION COMBINATOIRE - par chunks
-# ============================================================
-def mutate_word(w: str, leet_level: int):
-    """Applique TOUTES les mutations a un mot de base."""
-    out = set()
-    for c in case_variants(w):
-        out.add(c)
-        out.add(c[::-1])
-        out.add(c + c)
-        out |= leet_variants(c, leet_level)
-        if leet_level > 0 and len(c) <= 20:
-            out |= leet_variants(c[::-1], leet_level)
-    return out
-
-
-def suffixes_for(profile: dict):
-    """Suffixes psychologiques : dates, chiffres, clavier, symboles."""
-    s = set(NUMBER_PATTERNS)
-    s |= {w.upper() for w in KEYBOARD_WORDS}
-    s |= {w.capitalize() for w in KEYBOARD_WORDS}
-    s |= set(SYMBOL_SUFFIX)
-    for field in ("birthdate", "wedding"):
-        if profile.get(field):
-            s |= date_tokens(profile[field])
-    for num in (profile.get("phone", ""), profile.get("favnum", "")):
-        if num:
-            s |= {num, num + num}
-    bd = profile.get("birthdate", "")
-    m = re.match(r"\d{1,2}/\d{1,2}/(\d{4})", bd)
-    if m:
-        y = int(m.group(1))
-        s |= {str(n) for n in range(y - 3, y + 4)}
-    return {x for x in s if x}
-
-
-def base_tokens(profile: dict):
-    """Mots de base extraits du profil."""
-    bases = set()
-    for key in FIELDS:
-        if key in ("birthdate", "wedding", "phone", "favnum"):
+def split_items(text: str) -> list[str]:
+    if not text:
+        return []
+    parts = re.split(r"[,;/|\n]+", text)
+    items = []
+    for p in parts:
+        p = p.strip()
+        if not p:
             continue
-        val = profile.get(key, "").strip()
-        if val:
-            for part in re.split(r"[ ,;/]+", val):
-                if part:
-                    bases |= case_variants(part)
-    f, l = profile.get("firstname", ""), profile.get("lastname", "")
-    if f and l:
-        bases |= case_variants(f + l) | case_variants(l + f)
-        bases |= case_variants(f[0] + l) | case_variants(l + f[0])
-        bases |= case_variants(f + "." + l) | case_variants(f + "_" + l)
-        bases |= case_variants(f[0] + l[0])
-    return bases
+        items.append(p)
+        for sub in re.split(r"[\s._-]+", p):
+            sub = sub.strip()
+            if len(sub) >= 2:
+                items.append(sub)
+    return list(dict.fromkeys(items))
 
 
-def generate_chunks(profile: dict, min_len: int, max_len: int,
-                    combos: int, leet_level: int):
-    """Generateur paresseux : yield des chunks dedupliques localement."""
-    bases = base_tokens(profile)
-    suffixes = sorted(suffixes_for(profile))
-
-    def dedup_add(cands):
-        """Deduplication LOCALE au chunk (memoire constante)."""
-        trimmed = []
-        for c in cands:
-            c = c[:max_len]
-            if len(c) >= min_len:
-                trimmed.append(c)
-        return list(dict.fromkeys(trimmed))
-
-    # --- PHASE 1 : mots mutes seuls
-    for b in bases:
-        yield dedup_add(mutate_word(b, leet_level))
-
-    # --- PHASE 2 : mot + suffixe (mot+annee, mot+123, etc.)
-    for b in sorted(bases):
-        for w in mutate_word(b, leet_level):
-            cands = [w + s for s in suffixes]
-            cands += [s + w for s in suffixes]           # annee+mot
-            cands += [w + s + "!" for s in suffixes]     # mot+123!
-            yield dedup_add(cands)
-
-    # --- PHASE 3 : combinaisons multi-mots
-    base_list = sorted(bases)
-    if len(base_list) > 40:
-        base_list = base_list[:40]
-    suffix_list = suffixes[:60]
-    for n in range(2, combos + 1):
-        for combo in itertools.permutations(base_list, n):
-            for sep in ("", ".", "_", "-"):
-                word = sep.join(combo)
-                if len(word) > max_len:
-                    continue
-                cands = [word]
-                for w in mutate_word(word, leet_level):
-                    cands.append(w)
-                    for s in suffix_list:
-                        cands.append(w + s)
-                yield dedup_add(cands)
+def expand_dates(raw_dates: list[str]) -> list[str]:
+    tokens = []
+    for item in raw_dates:
+        tokens.append(item)
+        m = re.search(r"(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})", item)
+        if m:
+            d, mo, y = m.group(1).zfill(2), m.group(2).zfill(2), m.group(3)
+            yy = y[-2:]
+            d1, m1 = str(int(d)), str(int(mo))
+            tokens.extend([
+                y, yy, d + mo, mo + d, d1 + m1, m1 + d1,
+                d + mo + y, mo + d + y, d + mo + yy, mo + d + yy,
+                f"{d}/{mo}/{y}", f"{d}-{mo}-{y}",
+            ])
+        for digits in re.findall(r"\d+", item):
+            tokens.append(digits)
+    return list(dict.fromkeys(t for t in tokens if t))
 
 
-# ============================================================
-# 4. MAIN
-# ============================================================
+def word_forms(word: str, use_leet: bool) -> list[str]:
+    forms = [word, word.lower(), word.capitalize(), word.upper()]
+    if use_leet:
+        leet_full = "".join(LEET_MAP.get(ch.lower(), ch) for ch in word)
+        if leet_full != word:
+            forms.extend([leet_full, leet_full.capitalize()])
+    return list(dict.fromkeys(f for f in forms if f))
+
+
+def ask_user_profile() -> dict[str, str]:
+    print("=== WordSmith MAX - Assistant Rapide ===")
+    print("Séparez plusieurs infos par des virgules. Appuyez sur Entrée pour passer.\n")
+    data = {}
+    for key, label in PROFILE_QUESTIONS:
+        ans = input(f"  {label} : ").strip()
+        if ans:
+            data[key] = ans
+    return data
+
+
+def generate_passwords(profile: dict[str, str], extra: str, preset: str, min_len: int = 4, max_len: int = 30):
+    words = []
+    num_tokens = []
+
+    for key, val in profile.items():
+        if key in ("numbers", "dates"):
+            num_tokens.extend(expand_dates(split_items(val)))
+        else:
+            words.extend(split_items(val))
+
+    if extra:
+        for item in split_items(extra):
+            if item.isdigit():
+                num_tokens.append(item)
+            else:
+                words.append(item)
+
+    words = list(dict.fromkeys(w for w in words if w))
+    suffixes = list(dict.fromkeys(expand_dates(num_tokens) + num_tokens + COMMON_SUFFIXES))
+
+    use_leet = preset in ("balanced", "heavy")
+    max_suffixes = {"fast": 15, "balanced": 35, "heavy": len(suffixes)}[preset]
+    allow_pairs = preset in ("balanced", "heavy")
+    allow_triples = preset == "heavy"
+
+    seen = set()
+
+    def yield_valid(candidates):
+        batch = []
+        for c in candidates:
+            if not c or c in seen:
+                continue
+            seen.add(c)
+            if min_len <= len(c) <= max_len:
+                batch.append(c)
+        if batch:
+            yield batch
+
+    # 1. Mots de base + suffixes courants (les plus probables en premier)
+    for w in words:
+        forms = word_forms(w, use_leet)
+        cands = list(forms)
+        for f in forms:
+            for s in suffixes[:max_suffixes]:
+                cands.append(f"{f}{s}")
+                if s and not s.startswith(("!", "@", "#", "?", "_", ".")):
+                    cands.append(f"{s}{f}")
+        yield from yield_valid(cands)
+
+    # 2. Combinaisons de 2 mots + suffixes
+    if allow_pairs and len(words) >= 2:
+        for a, b in itertools.permutations(words[:20], 2):
+            for sep in ("", "_", ".", "-"):
+                combo = f"{a}{sep}{b}"
+                cands = word_forms(combo, use_leet)
+                for f in word_forms(combo, False)[:3]:
+                    for s in suffixes[: min(15, max_suffixes)]:
+                        cands.append(f"{f}{s}")
+                yield from yield_valid(cands)
+
+    # 3. Combinaisons de 3 mots (mode heavy)
+    if allow_triples and len(words) >= 3:
+        for a, b, c in itertools.permutations(words[:10], 3):
+            for sep in ("", ".", "_"):
+                combo = f"{a}{sep}{b}{sep}{c}"
+                cands = word_forms(combo, use_leet)
+                for s in suffixes[:10]:
+                    cands.append(f"{combo}{s}")
+                yield from yield_valid(cands)
+
+
 def main():
-    ap = argparse.ArgumentParser(
-        description="WordSmith MAX - generateur de wordlists personnalisees",
-        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description="WordSmith MAX - Générateur simple de wordlist")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Poser les questions une par une")
+    parser.add_argument("-w", "--words", default="", help="Mots clés séparés par des virgules (nom, pseudo, ville...)")
+    parser.add_argument("-d", "--dates", default="", help="Dates ou années séparées par des virgules (ex: 1998, 14/07/2001)")
+    parser.add_argument("-x", "--extra", default="", help="Infos supplémentaires séparées par des virgules")
+    parser.add_argument("-p", "--preset", choices=["fast", "balanced", "heavy"], default="balanced",
+                        help="Niveau : fast (rapide), balanced (équilibré), heavy (complet)")
+    parser.add_argument("-n", "--limit", type=int, default=0, help="Limite max de mots de passe (0 = tout)")
+    parser.add_argument("--min", dest="min_len", type=int, default=4, help="Longueur min (défaut: 4)")
+    parser.add_argument("--max", dest="max_len", type=int, default=30, help="Longueur max (défaut: 30)")
+    parser.add_argument("--sample", type=int, default=0, help="Afficher N exemples sans créer le fichier")
+    parser.add_argument("-o", "--output", default="wordlist.txt", help="Nom du fichier de sortie (défaut: wordlist.txt)")
 
-    # Champs du profil (options courtes uniquement)
-    for key, (flag, label) in FIELDS.items():
-        ap.add_argument(f"-{flag}", dest=key, metavar="", help=label)
+    args = parser.parse_args()
+    profile = {}
 
-    # Options de controle
-    ap.add_argument("-i", "--interactive", action="store_true",
-                    help="Remplir le profil en mode interactif")
-    ap.add_argument("-m", dest="min", type=int, default=4, metavar="",
-                    help="Longueur minimale (defaut 4)")
-    ap.add_argument("-M", dest="max", type=int, default=24, metavar="",
-                    help="Longueur maximale (defaut 24)")
-    ap.add_argument("-C", dest="combos", type=int, default=3, metavar="",
-                    help="Nb max de mots combines (defaut 3)")
-    ap.add_argument("-L", dest="leet", type=int, default=2,
-                    choices=[0, 1, 2], metavar="",
-                    help="0=off 1=basique 2=agressif (defaut 2)")
-    ap.add_argument("-N", dest="limit", type=int, default=0, metavar="",
-                    help="Nb max de mots de passe (0 = illimite)")
-    ap.add_argument("-o", dest="output", default="wordlist.txt", metavar="",
-                    help="Fichier de sortie (defaut wordlist.txt)")
+    if args.words:
+        profile["words"] = args.words
+    if args.dates:
+        profile["dates"] = args.dates
 
-    args = ap.parse_args()
+    if args.interactive or (not profile and not args.extra):
+        profile.update(ask_user_profile())
 
-    profile = {k: v for k, v in vars(args).items()
-               if k in FIELDS and v}
-    if args.interactive:
-        profile.update(interactive_profile())
-    if not profile:
-        ap.error("Aucune information fournie. Utilisez -i ou des options "
-                 "comme -f, -l, -p...")
+    if not profile and not args.extra:
+        parser.error("Aucune donnée fournie.")
 
-    print(f"[*] Profil : {profile}")
-    if args.limit:
-        print(f"[*] Limite fixee a {args.limit:,} mots de passe.")
+    gen = generate_passwords(
+        profile=profile,
+        extra=args.extra,
+        preset=args.preset,
+        min_len=args.min_len,
+        max_len=args.max_len,
+    )
 
-    total = 0
-    limit = args.limit
+    if args.sample > 0:
+        shown = 0
+        for batch in gen:
+            for item in batch:
+                print(item)
+                shown += 1
+                if shown >= args.sample:
+                    return
+        return
+
+    count = 0
     tmp_file = args.output + ".tmp"
-
-    with open(tmp_file, "w", encoding="utf-8", errors="ignore") as fh:
+    with open(tmp_file, "w", encoding="utf-8", errors="ignore") as out:
         stop = False
-        for chunk in generate_chunks(profile, args.min, args.max,
-                                     args.combos, args.leet):
-            if limit and total + len(chunk) > limit:
-                chunk = chunk[:limit - total]   # coupe pile a la limite
-                stop = True
-            fh.write("\n".join(chunk) + "\n")
-            total += len(chunk)
-            sys.stdout.write(f"\r[+] {total:,} mots de passe generes...")
-            sys.stdout.flush()
+        for batch in gen:
+            for pwd in batch:
+                out.write(pwd + "\n")
+                count += 1
+                if count % 20000 == 0:
+                    sys.stdout.write(f"\r[+] {count:,} mots de passe générés...")
+                    sys.stdout.flush()
+                if args.limit and count >= args.limit:
+                    stop = True
+                    break
             if stop:
                 break
 
-    print(f"\n[*] Generation terminee : {total:,} lignes brutes.")
-
-    # Si une limite est fixee : pas de gros tri final (gain temps/RAM)
-    if limit:
-        os.replace(tmp_file, args.output)
-        print(f"[OK] {total:,} mots de passe ecrits dans {args.output}")
-        return
-
-    print("[*] Deduplication finale (peut consommer de la RAM pour les "
-          "tres gros fichiers)...")
-    try:
-        with open(tmp_file, "r", encoding="utf-8", errors="ignore") as fin:
-            lines = sorted(set(fin))
-        with open(args.output, "w", encoding="utf-8", errors="ignore") as fout:
-            fout.writelines(lines)
-        os.remove(tmp_file)
-        print(f"[OK] {len(lines):,} mots de passe uniques ecrits dans "
-              f"{args.output}")
-    except MemoryError:
-        os.replace(tmp_file, args.output)
-        print(f"[!] Memoire insuffisante pour dedupliquer - fichier brut "
-              f"conserve ({total:,} lignes, possibles doublons).")
-        print("    Astuce Windows : Get-Content wordlist.txt | "
-              "Sort-Object -Unique | Set-Content wordlist_unique.txt")
+    os.replace(tmp_file, args.output)
+    print(f"\r[OK] {count:,} mots de passe enregistrés dans {args.output}")
 
 
 if __name__ == "__main__":
